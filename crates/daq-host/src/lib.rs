@@ -1,6 +1,9 @@
+pub mod cli;
+pub mod gui;
 pub mod logger;
 pub mod plotter;
 pub mod serial_client;
+pub mod worker;
 
 use std::fmt;
 
@@ -29,6 +32,7 @@ pub enum HostError {
     Protocol(String),
     InvalidInput(String),
     Plot(String),
+    Gui(String),
 }
 
 impl fmt::Display for HostError {
@@ -43,6 +47,7 @@ impl fmt::Display for HostError {
             Self::Protocol(msg) => write!(f, "Protocol error: {msg}"),
             Self::InvalidInput(msg) => write!(f, "Invalid input: {msg}"),
             Self::Plot(msg) => write!(f, "Plotting error: {msg}"),
+            Self::Gui(msg) => write!(f, "GUI error: {msg}"),
         }
     }
 }
@@ -58,7 +63,8 @@ impl std::error::Error for HostError {
             | Self::Timeout(_)
             | Self::Protocol(_)
             | Self::InvalidInput(_)
-            | Self::Plot(_) => None,
+            | Self::Plot(_)
+            | Self::Gui(_) => None,
         }
     }
 }

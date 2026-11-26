@@ -9,3 +9,15 @@ serialport = "4"
 csv = "1"
 chrono = "0.4"
 plotters = "0.3"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3.5"
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "links",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+egui_plot = "0.38"
