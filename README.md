@@ -1,26 +1,37 @@
-# Underwater Thruster Load Cell DAQ (ESP32 + HX711)
+# Underwater Thruster Load Cell DAQ (ESP32 + HX711 — Rust & Embassy)
 
-Sistem Data Acquisition (DAQ) berbasis **ESP32 DevKit V1** dan modul ADC 24-bit **HX711** untuk mengkarakterisasi gaya dorong (*forward* & *reverse thrust*), konsumsi daya listrik, serta efisiensi propulsi (*gf/W*) pada *underwater thruster* (ROV/AUV).
+Sistem Data Acquisition (DAQ) berbasis **ESP32 DevKit V1** (`esp-hal` + `esp-rtos`/Embassy) dan ADC 24-bit **HX711** beserta aplikasi host desktop native (`daq-host` berbasis `eframe`/`egui`) untuk mengkarakterisasi gaya dorong (*forward* & *reverse thrust*), konsumsi daya listrik, serta efisiensi propulsi (*gf/W*) pada *underwater thruster* (ROV/AUV).
+
+> **Layout Branch Git:**
+> - `main` — Implementasi **Rust + Embassy firmware + Native GUI / CLI host** (aktif saat ini).
+> - `stable` — Versi legacy **Arduino (PlatformIO) + Python (`host_logger/`)** yang dipertahankan sebagai rujukan stabil.
 
 ---
 
-## 1. Arsitektur Mekanis & Isolasi Sistem
+## 1. Arsitektur Sistem & Workspace
 
+### A. Arsitektur Mekanis & Isolasi Elektrikal
 - **Konfigurasi Mekanis (Vertical In-Line Cantilever):**
   - Load cell kapasitas $\ge 20\text{ kg}$ dipasang berdiri vertikal di atas permukaan air.
   - Ujung atas dibaut kaku ke *bracket* statis menggunakan *spacer* ($2\text{--}3\text{ mm}$), sedangkan ujung bawah menggantung bebas ($3\text{--}5\text{ cm}$ di atas air) dan tersambung segaris dengan lengan/balok aluminium vertikal menuju thruster di dalam air.
   - Lubang angka-8 (*binocular strain gauge*) menghadap ke samping sehingga permukaan sensitif menghadap searah vektor dorongan horizontal thruster.
-- **Isolasi Elektrikal & Akuisisi:**
+- **Isolasi Elektrikal:**
   - Pembangkitan sinyal ESC (**DShot**) serta pembacaan daya (**Watt Meter** & **Tang Ampere**) diisolasi dari ESP32 DAQ untuk menghindari *ground-loop noise* pada jembatan Wheatstone load cell dan mencegah *timing jitter*.
-- **Pemrosesan Sinyal (Digital Filtering):**
-  - Pembacaan HX711 dilakukan secara *non-blocking* (`scale.is_ready()`), diproses melalui **Median Filter** (*window* = 5 sampel) untuk membuang *spike* getaran mekanis di air, lalu dihaluskan menggunakan **Exponential Moving Average (EMA)** dengan $\alpha = 0.35$.
+
+### B. Struktur Workspace Rust
+| Komponen | Lokasi | Deskripsi |
+| :--- | :--- | :--- |
+| **Protokol Framing** | `crates/daq-proto` | `#![no_std]` — COBS + `postcard` + CRC32-IEEE (`PROTOCOL_VERSION = 1`, `MAX_FRAME_BYTES = 128`) diakhiri delimiter `0x00` melalui `UART0` (`115200 8N1`). |
+| **DSP & Kalibrasi** | `crates/daq-dsp` | `#![no_std]` — Filter **Median-5** + **EMA** ($\alpha = 0.35$), statistik snapshot 20 sampel (`avg_kgf`, `avg_gf`, `std_dev_gf`), logika Dry Calibration & In-Water Tare, serta deteksi fault `Timeout` / `RailStuck`. |
+| **Firmware ESP32** | `firmware/` | `#![no_std]` `#![no_main]` — `esp-hal` + `esp-rtos` (Embassy) pada target `xtensa-esp32-none-elf` (`esp32doit-devkit-v1`), hardware watchdog `TIMG1` 5 detik, dan penyimpanan kalibrasi *wear-leveled* di partisi flash `cal_store` (`sequential-storage` + `esp-storage`). |
+| **Host Desktop & CLI** | `crates/daq-host` | Binary tunggal `daq-host` (`./target/release/daq-host`): default membuka GUI native (`eframe`/`egui` + `egui_plot`), dilengkapi subcommand CLI (`gui`, `step`, `continuous`, `tare`, `calibrate`, `info`, `plot`), pencatatan CSV ke `logs/`, dan ekspor plot PNG offline via `plotters`. |
 
 ---
 
 ## 2. Tabel Wiring (ESP32 DevKit V1 $\leftrightarrow$ HX711 $\leftrightarrow$ Load Cell)
 
 ### A. Koneksi Modul HX711 ke ESP32
-> **Penting:** Gunakan pin **3V3** (bukan 5V/VIN) untuk mencatu daya `VCC` HX711 agar level tegangan sinyal `DOUT` aman dan kompatibel dengan GPIO 3.3V pada ESP32.
+> **Penting:** Gunakan pin **3V3** (bukan `5V`/`VIN`) untuk mencatu `VCC` HX711 agar level tegangan sinyal `DOUT` aman dan kompatibel dengan GPIO 3.3V pada ESP32.
 
 | Pin Modul HX711 | Pin ESP32 DevKit V1 | Keterangan Fungsi |
 | :--- | :--- | :--- |
@@ -38,11 +49,11 @@ Sistem Data Acquisition (DAQ) berbasis **ESP32 DevKit V1** dan modul ADC 24-bit 
 | **Putih (White)** | **A-** | Signal Output Negatif |
 | **Hijau / Biru (Green/Blue)** | **A+** | Signal Output Positif |
 
-### C. Diagram Teks Arsitektur Sistem
+### C. Diagram Arsitektur
 
 ```text
   [ Beban / Thruster di Air ]
-              │ (Gaya Dorong Horizontal -> Kgf / gf)
+              │ (Gaya Dorong Horizontal -> kgf / gf)
               ▼
     ┌───────────────────┐
     │ Load Cell (>=20kg)│
@@ -54,101 +65,148 @@ Sistem Data Acquisition (DAQ) berbasis **ESP32 DevKit V1** dan modul ADC 24-bit 
     └─────────┬─────────┘       DT  -> GPIO 16
               │                 SCK -> GPIO 4
               ▼
-    ┌───────────────────┐
-    │  ESP32 DevKit V1  │ (Median Window=5 + EMA alpha=0.35 + NVS)
-    └─────────┬─────────┘
-              │ USB UART @ 115200 baud
+    ┌────────────────────────────────────────────────────────┐
+    │ ESP32 DevKit V1 (Rust + Embassy RTOS + TIMG1 5s MWDT)  │
+    │ Median-5 + EMA(0.35) + Flash cal_store (0x3F0000)      │
+    └─────────┬──────────────────────────────────────────────┘
+              │ USB UART0 @ 115200 8N1 (COBS + postcard + CRC32)
               ▼
-    ┌──────────────────────────────────────────────────────────┐
-    │ Host PC (host_logger/daq_logger.py & plot_curves.py)     │
-    │  + Input Manual: Throttle DShot (%), Voltage (V), Arus(A)│
-    └──────────────────────────────────────────────────────────┘
+    ┌────────────────────────────────────────────────────────┐
+    │ Host PC: `daq-host` (Native egui GUI & Headless CLI)   │
+    │  + Input Manual: Throttle DShot (%), Voltage (V), A    │
+    │  + Output: logs/*.csv & High-DPI PNG (`plotters`)      │
+    └────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 3. SOP: Kalibrasi Skala Kering (`c`) vs Tare di Dalam Air (`t`)
+## 3. Build & Flash Firmware ESP32
 
-Firmware memisahkan secara ketat antara **Kalibrasi Faktor Skala (`c`)** dan **Tare/Zeroing (`t`)**:
+Firmware berada di direktori `firmware/` (dikecualikan dari workspace host root karena menargetkan arsitektur Xtensa `xtensa-esp32-none-elf`).
 
-### A. Prosedur Kalibrasi Skala (`c` — Dilakukan Sekali di Darat / Meja Uji)
-Kalibrasi skala bertujuan mencari kemiringan kurva (*counts per gram-force*) dari load cell dan lengan mekanis, kemudian menyimpannya secara permanen di memori flash **NVS** (`Preferences` namespace `thrust_daq`, key `cal_factor`).
-1. Pastikan rangkaian mekanis terpasang dan tidak ada beban tarik yang bekerja.
-2. Kirim perintah `c` melalui Serial Monitor atau pilih menu **[4] Dry Scale Calibration** pada `daq_logger.py`.
-3. Ketik `ok` saat diminta untuk mengambil baseline ADC mentah tanpa beban (`read_average(30)`).
-4. Pasang beban kalibrasi yang diketahui massanya secara akurat (misal menggunakan timbangan gantung/katrol searah vektor dorong thruster).
-5. Masukkan nilai massa beban dalam satuan **KILOGRAM (kg)** (contoh: `2.50` untuk $2.5\text{ kg}$) lalu tekan **ENTER**.
-6. ESP32 membaca ADC berbeban (`read_average(30)`), menghitung:
-   $$\text{cal\_factor} = \frac{\text{rawLoaded} - \text{rawZeroBaseline}}{\text{knownWeightKg} \times 1000.0}$$
-   menyimpannya ke NVS, dan menampilkan hasil verifikasi pembacaan dalam satuan **kgf** dan **gf**.
+### A. Prasyarat Toolchain
+- Toolchain Rust Xtensa (`+esp`) beserta `~/export-esp.sh` (dari `espup`).
+- `espflash` untuk mem-flash firmware beserta tabel partisi khusus.
 
-### B. Prosedur In-Water Tare / Zeroing (`t` — Dilakukan Saat Thruster di Dalam Air)
-Saat rig dicelupkan ke dalam kolam/tangki uji, gaya apung (*buoyancy*) dari thruster dan kabel akan menggeser titik nol (*offset*) load cell, tetapi **tidak mengubah sensitivitas/faktor skala** load cell.
-1. Celupkan thruster ke dalam air pada posisi uji dan pastikan baling-baling **diam sempurna** (Throttle = $0\%$).
-2. Kirim perintah `t` melalui Serial Monitor atau pilih menu **[3] In-Water Tare / Zeroing** pada `daq_logger.py`.
-3. ESP32 memanggil `scale.tare(25)` dan me-reset buffer filter tanpa menyentuh `cal_factor` yang tersimpan di NVS. Pembacaan kini kembali ke $0.0000\text{ kgf}$ di dalam air.
+### B. Tabel Partisi Flash (`firmware/partitions.csv`)
+`firmware/espflash.toml` secara otomatis mengarahkan `espflash` untuk menggunakan `firmware/partitions.csv`:
+- `factory` (`app`, `factory`, offset `0x10000`, size `0x300000`) — aplikasi firmware.
+- `cal_store` (`data`, `undefined`, offset `0x3F0000`, size `0x10000`) — penyimpanan *wear-leveled* `cal_factor` oleh `sequential-storage`.
+
+### C. Perintah Build & Flash
+```bash
+# 1. Aktifkan environment toolchain ESP (Xtensa)
+source ~/export-esp.sh
+
+# 2. Masuk ke direktori firmware dan build release
+cd firmware
+cargo +esp build --release
+
+# 3. Flash ke ESP32 DevKit V1 dengan tabel partisi khusus
+espflash flash --partition-table partitions.csv target/xtensa-esp32-none-elf/release/daq-firmware
+
+# Atau build + flash + monitor langsung via cargo runner:
+# cargo +esp run --release
+```
 
 ---
 
-## 4. Daftar Perintah Serial ESP32 (`115200` baud)
+## 4. Build & Penggunaan Host (`daq-host`)
 
-| Perintah | Nama Fungsi | Deskripsi Output / Aksi |
-| :---: | :--- | :--- |
-| `c` | **Scale Calibration** | Kalibrasi interaktif dengan input beban dalam **kg**; menyimpan `cal_factor` ke NVS. |
-| `t` | **In-Water Tare** | Meng-nol-kan offset (`scale.tare(25)`) saat thruster di air tanpa mengubah `cal_factor`. |
-| `s` | **Toggle Stream** | Mengaktifkan/menghentikan stream CSV 10 Hz (`100 ms`): `Time_ms,Thrust_Raw_kgf,Thrust_Filtered_kgf,Thrust_Filtered_gf` |
-| `r` | **Single Snapshot** | Mengambil 20 sampel terfilter berturut-turut dan mencetak 1 baris: `SNAPSHOT,<avg_kgf>,<avg_gf>,<std_dev_gf>` |
-| `p` | **Print Info** | Menampilkan `cal_factor` aktif, offset ADC saat ini, serta pembacaan thrust terakhir. |
-| `h` | **Help Menu** | Menampilkan daftar perintah pada Serial Monitor. |
+### A. Build Aplikasi Host (Release)
+Dari root repositori:
+```bash
+cargo build --release -p daq-host
+```
+Binary hasil kompilasi tersedia di `./target/release/daq-host`.
+
+### B. Menjalankan Native Desktop GUI (Default)
+Menjalankan `daq-host` tanpa subcommand (atau dengan `gui`) akan membuka GUI desktop native (`eframe`/`egui` + `egui_plot`):
+```bash
+# Deteksi port serial otomatis
+./target/release/daq-host
+
+# Atau tentukan port dan baud rate secara eksplisit
+./target/release/daq-host --port /dev/ttyUSB0 --baud 115200
+# atau:
+./target/release/daq-host gui --port /dev/ttyUSB0
+```
+Fitur di dalam GUI meliputi:
+- Pemilihan port serial & koneksi langsung ke ESP32 (dengan status badge **CONNECTED · OK / Timeout / RailStuck** dan badge **Flash Persisted / Unconfigured (default 100.0)**).
+- Live telemetry readout (`Thrust_Filtered_kgf`, `Thrust_Filtered_gf`, `Thrust_Raw_kgf`) & grafik *time-series* real-time (`Start/Stop Stream 10 Hz` + perekaman `Continuous CSV`).
+- Panel **Step-Snapshot Test**: input `Throttle_DShot_%`, `Voltage_V`, `Current_A`, tombol **Take Snapshot** (20 sampel terfilter), tabel hasil live lengkap dengan `Power_W` & `Efficiency_gf_per_W`, serta ekspor grafik PNG.
+- Wizard **Dry Scale Calibration** dan tombol **In-Water Tare (0.00 kgf)**.
+
+### C. Subcommand CLI (`daq-host`)
+Seluruh mode juga dapat dijalankan secara *headless* dari terminal:
+
+| Perintah | Deskripsi |
+| :--- | :--- |
+| `daq-host [gui] [-p PORT] [-b BAUD]` | Membuka Native Desktop GUI (mode default). |
+| `daq-host step [-p PORT] [-b BAUD] [-o OUTPUT_CSV] [--no-tare]` | Sesi interaktif **Step-Snapshot**: menanyakan tare awal (kecuali `--no-tare`), meminta input `Throttle_DShot_%`, `Voltage_V`, `Current_A`, mengambil 20-sample snapshot, dan menulis CSV ke `logs/step_test_<timestamp>.csv`. |
+| `daq-host continuous [-p PORT] [-b BAUD] [-o OUTPUT_CSV]` | Mengaktifkan stream 10 Hz dari ESP32 dan merekam hingga `Ctrl+C` ke `logs/continuous_<timestamp>.csv`. |
+| `daq-host tare [-p PORT] [-b BAUD]` | Menjalankan **In-Water Tare** (25 sampel, hanya meng-update offset di RAM tanpa menyentuh flash `cal_factor`). |
+| `daq-host calibrate [-p PORT] [-b BAUD] [-w WEIGHT_KG]` | Menjalankan wizard 2-langkah **Dry Scale Calibration** (baseline tanpa beban -> pasang beban `WEIGHT_KG` -> hitung `cal_factor` & simpan ke flash `cal_store`). |
+| `daq-host info [-p PORT] [-b BAUD]` | Membaca dan menampilkan `cal_factor` aktif, status persistensi flash, `tare_offset_raw`, status streaming, pembacaan terakhir, serta `SensorStatus`. |
+| `daq-host plot [CSV_PATH] [-o OUTPUT_PNG]` | Merender grafik PNG beresolusi tinggi secara offline dari file CSV **Step-Snapshot** (3 panel: Thrust vs Throttle dengan error bar, Power & Current dual Y-axis, Efficiency vs Thrust) atau **Continuous** (`Thrust_Raw_kgf`, `Thrust_Filtered_kgf`, `Thrust_Filtered_gf`). Jika `CSV_PATH` dikosongkan, otomatis memilih `.csv` terbaru di `logs/`. |
+
+Contoh penggunaan CLI:
+```bash
+# Cek info kalibrasi & status sensor
+./target/release/daq-host info --port /dev/ttyUSB0
+
+# Dry calibration dengan beban 2.5 kg
+./target/release/daq-host calibrate --port /dev/ttyUSB0 --weight-kg 2.5
+
+# In-water tare
+./target/release/daq-host tare --port /dev/ttyUSB0
+
+# Step-snapshot & continuous logging
+./target/release/daq-host step --port /dev/ttyUSB0
+./target/release/daq-host continuous --port /dev/ttyUSB0
+
+# Render plot PNG dari CSV terbaru di logs/
+./target/release/daq-host plot
+./target/release/daq-host plot logs/step_test_20261126_140000.csv -o logs/kurva_thruster.png
+```
+
+### D. Skema Output CSV (`logs/`)
+- **Step-Snapshot (`logs/step_test_<YYYYMMDD_HHMMSS>.csv`):**
+  `Step_Index,Timestamp_ISO,Throttle_DShot_%,Voltage_V,Current_A,Power_W,Thrust_kgf,Thrust_gf,Thrust_StdDev_gf,Efficiency_gf_per_W`
+- **Continuous Stream (`logs/continuous_<YYYYMMDD_HHMMSS>.csv`):**
+  `Host_Timestamp_ISO,Elapsed_s,ESP32_Time_ms,Thrust_Raw_kgf,Thrust_Filtered_kgf,Thrust_Filtered_gf`
 
 ---
 
-## 5. Instalasi & Penggunaan Host Python Logger
+## 5. SOP: Dry Calibration vs In-Water Tare
 
-### A. Build & Upload Firmware ESP32 (PlatformIO)
-```bash
-# Build firmware
-pio run
+Sistem memisahkan secara ketat antara **Dry Scale Calibration** (persisten di flash) dan **In-Water Tare** (hanya offset RAM):
 
-# Upload ke board ESP32 DevKit V1
-pio run --target upload
+### A. Dry Scale Calibration (Dilakukan di Darat / Meja Uji)
+Bertujuan menentukan faktor skala (*ADC counts per gram-force*) dari load cell dan menyimpannya secara permanen di partisi flash `cal_store` (offset `0x3F0000`). Jika belum pernah dikalibrasi, firmware memakai fallback `DEFAULT_CAL_FACTOR = 100.0` (ditampilkan sebagai *Unconfigured* pada host).
+1. Pastikan rig mekanis terpasang di meja uji dan **tidak ada beban** yang bekerja.
+2. Jalankan `daq-host calibrate` atau klik **Dry Scale Calibration** di GUI.
+3. Pada langkah 1 (`CalReadZero`), firmware merata-ratakan `30` sampel ADC mentah (`raw_zero_baseline`).
+4. Pasang beban kalibrasi yang diketahui massanya secara akurat dalam satuan **kilogram (`kg`)**, misalnya `2.5` untuk $2.5\text{ kg}$, searah vektor dorong load cell.
+5. Pada langkah 2 (`CalCommitLoad`), masukkan massa beban dalam **kg**. Firmware merata-ratakan `30` sampel ADC berbeban (`raw_loaded`), memvalidasi selisih ADC minimal (`|raw_loaded - raw_zero_baseline| >= 100`), menghitung:
+   $$\text{cal\_factor} = \frac{\text{raw\_loaded} - \text{raw\_zero\_baseline}}{\text{known\_weight\_kg} \times 1000.0}$$
+   menyimpan hasilnya ke flash `cal_store`, lalu memverifikasi pembacaan (`10` sampel) dalam `kgf` dan `gf`.
 
-# Buka Serial Monitor (opsional)
-pio device monitor
-```
+### B. In-Water Tare / Zeroing (Dilakukan Saat Thruster di Dalam Air)
+Saat thruster dicelupkan ke tangki/kolam uji, gaya apung (*buoyancy*) thruster dan tarikan kabel menggeser titik nol (*offset*) tanpa mengubah sensitivitas skala load cell.
+1. Celupkan thruster pada posisi uji dan pastikan baling-baling **diam sempurna** (Throttle = $0\%$).
+2. Jalankan `daq-host tare` atau klik **In-Water Tare** di GUI.
+3. Firmware mengambil rata-rata `25` sampel ADC, memperbarui `tare_offset_raw` di RAM, dan me-reset buffer filter **Median-5 + EMA** tanpa mengubah `cal_factor` yang tersimpan di flash. Pembacaan kini kembali ke `0.000 kgf` di dalam air.
 
-### B. Instalasi Dependensi Python
-```bash
-pip install -r host_logger/requirements.txt
-```
+---
 
-### C. Menjalankan `daq_logger.py`
-```bash
-# Menjalankan menu interaktif (otomatis mendeteksi port serial ESP32)
-python3 host_logger/daq_logger.py
+## 6. Indikator Fault Sensor & Watchdog
 
-# Atau menentukan port dan mode secara langsung:
-python3 host_logger/daq_logger.py --port /dev/ttyUSB0 --mode step
-python3 host_logger/daq_logger.py --port /dev/ttyUSB0 --mode continuous
-```
+Firmware memantau kesehatan HX711 (`SensorHealth`) pada setiap siklus akuisisi dan melaporkannya melalui `Response::Info` / status GUI & `DaqError`:
 
-- **Mode 1 — Interactive Step-Snapshot (`step`):**
-  1. Atur throttle DShot pada controller eksternal hingga putaran tunak (*steady-state*).
-  2. Masukkan nilai `Throttle_DShot_%` (contoh: `-50`, `25`, `50`, `75`, `100`), `Voltage_V` (dari Watt Meter), dan `Current_A` (dari Tang Ampere / Watt Meter).
-  3. Script otomatis mengirim perintah `r` ke ESP32, menerima rata-rata 20 sampel (`Thrust_kgf`, `Thrust_gf`, `Thrust_StdDev_gf`), menghitung `Power_W` dan `Efficiency_gf_per_W`, lalu menyimpannya ke `logs/step_test_<timestamp>.csv`.
-- **Mode 2 — Continuous Stream (`continuous`):**
-  - Merekam seluruh data transien 10 Hz (`s`) ke `logs/continuous_<timestamp>.csv` hingga pengguna menekan `Ctrl+C`.
-
-### D. Membuat Grafik Karakteristik Thruster (`plot_curves.py`)
-```bash
-# Otomatis mem-plot file CSV terbaru di dalam folder logs/
-python3 host_logger/plot_curves.py
-
-# Atau memilih file CSV tertentu dan menentukan lokasi output PNG
-python3 host_logger/plot_curves.py logs/step_test_20261115_140000.csv -o logs/kurva_thruster.png
-```
-- Untuk data **Step-Snapshot**, `plot_curves.py` menghasilkan grafik 3 panel beresolusi tinggi (`.png`):
-  1. **Thrust (kgf) vs Throttle DShot (%)** lengkap dengan *error bar* standar deviasi.
-  2. **Electrical Power (W) & Current (A) vs Throttle DShot (%)** (*dual Y-axis*).
-  3. **Propulsive Efficiency (gf/W) vs Thrust (kgf)**.
-- Untuk data **Continuous Stream**, `plot_curves.py` menghasilkan grafik *time-series* perbandingan `Thrust_Raw_kgf` terhadap `Thrust_Filtered_kgf` dan `Thrust_Filtered_gf`.
+| Indikator / Fault | Kondisi Pemicu | Tindak Lanjut Pemeriksaan |
+| :--- | :--- | :--- |
+| **`OK`** | Pembacaan HX711 normal dalam rentang 24-bit yang valid. | Sistem siap ukur. |
+| **`Timeout`** (`DaqError::SensorTimeout`) | Pin `DOUT` (`GPIO 16`) tidak menjadi *ready* (`LOW`) dalam batas waktu **2000 ms** (`HX711_TIMEOUT_MS`). | Periksa kabel `DOUT` (`GPIO 16`), `SCK` (`GPIO 4`), catu daya `3V3` & `GND`, serta solderan modul HX711. |
+| **`RailStuck`** (`DaqError::SensorRailStuck`) | ADC HX711 menghasilkan nilai penuh 24-bit (*rail* positif `0x7FFFFF` atau negatif `-0x800000`) selama **3 pembacaan berturut-turut** (`RAIL_FAULT_THRESHOLD = 3`). | Periksa kabel jembatan Wheatstone load cell (`E+`, `E-`, `A+`, `A-`), kemungkinan kabel putus/terlepas, beban berlebih (*overload*), atau pin `DOUT` terhubung pendek ke rail. |
+| **Watchdog Reset (`TIMG1` 5s MWDT)** | Task akuisisi HX711 atau UART RX gagal memperbarui heartbeat selama **5 detik**. | Firmware melakukan reset perangkat lunak/MWDT otomatis untuk memulihkan sistem; host akan mendeteksi terputusnya link dan dapat melakukan koneksi ulang. |

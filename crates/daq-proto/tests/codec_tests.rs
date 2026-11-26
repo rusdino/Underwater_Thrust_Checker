@@ -27,7 +27,7 @@ fn roundtrip_all_commands_and_responses() {
         };
         let mut buf = [0u8; MAX_FRAME_BYTES];
         let len = encode_frame(&env, &mut buf).expect("command encode should succeed");
-        assert!(len >= 2 && len <= MAX_FRAME_BYTES);
+        assert!((2..=MAX_FRAME_BYTES).contains(&len));
         assert_eq!(buf[len - 1], 0x00, "frame must end with 0x00 delimiter");
         assert!(
             !buf[..len - 1].contains(&0x00),
@@ -115,7 +115,7 @@ fn roundtrip_all_commands_and_responses() {
         };
         let mut buf = [0u8; MAX_FRAME_BYTES];
         let len = encode_frame(&env, &mut buf).expect("response encode should succeed");
-        assert!(len >= 2 && len <= MAX_FRAME_BYTES);
+        assert!((2..=MAX_FRAME_BYTES).contains(&len));
         assert_eq!(buf[len - 1], 0x00, "frame must end with 0x00 delimiter");
         assert!(
             !buf[..len - 1].contains(&0x00),
@@ -152,7 +152,10 @@ fn rejects_single_bit_flip_crc() {
 
     let res: Result<Envelope<Response>, CodecError> = decode_frame(&buf[..body_len]);
     assert!(
-        matches!(res, Err(CodecError::CrcMismatch) | Err(CodecError::CobsFailed)),
+        matches!(
+            res,
+            Err(CodecError::CrcMismatch) | Err(CodecError::CobsFailed)
+        ),
         "expected CrcMismatch (or CobsFailed if overhead byte hit), got {res:?}"
     );
 
