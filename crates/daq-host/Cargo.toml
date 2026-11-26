@@ -1,0 +1,11 @@
+[package]
+name = "daq-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+daq-proto = { path = "../daq-proto" }
+serialport = "4"
+csv = "1"
+chrono = "0.4"
+plotters = "0.3"
