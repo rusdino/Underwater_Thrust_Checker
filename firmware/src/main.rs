@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+// `Hx711Driver::read_average` is part of the driver API; `main` uses `read_checked_average` for per-sample heartbeats & rail checks.
+#[allow(dead_code)]
 mod hx711;
 mod protocol_io;
 mod storage;
@@ -9,8 +11,7 @@ use core::sync::atomic::Ordering;
 
 use daq_dsp::{
     compute_cal_factor, compute_snapshot_stats, CalibrationState, SensorHealth, ThrustFilter,
-    CALIBRATION_SAMPLES, DEFAULT_CAL_FACTOR, RAIL_FAULT_THRESHOLD, SNAPSHOT_SAMPLES, TARE_SAMPLES,
-    VERIFY_SAMPLES,
+    CALIBRATION_SAMPLES, DEFAULT_CAL_FACTOR, SNAPSHOT_SAMPLES, TARE_SAMPLES, VERIFY_SAMPLES,
 };
 use daq_proto::{Command, DaqError, Envelope, Response, SensorStatus, PROTOCOL_VERSION};
 use embassy_executor::Spawner;
@@ -143,11 +144,33 @@ async fn hx711_task(mut hx711: Hx711Driver<'static>, mut cal_storage: Calibratio
 
     perform_initial_tare(&mut hx711, &mut cal_state, &mut filter, &mut sensor_health).await;
 
+    let mut sensor_deadline = Instant::now() + Duration::from_millis(HX711_TIMEOUT_MS);
+
     loop {
+        let now = Instant::now();
+        let remaining_ms = match sensor_deadline.checked_duration_since(now) {
+            Some(rem) if rem.as_micros() > 0 => rem.as_micros().div_ceil(1000),
+            _ => {
+                // Poll immediately once deadline expires so command bursts cannot mask SensorTimeout.
+                let sample_start = Instant::now();
+                let res = hx711.read_raw_timeout(0).await;
+                handle_idle_sample_result(
+                    res,
+                    sample_start,
+                    &cal_state,
+                    &mut filter,
+                    &mut sensor_health,
+                    &mut sensor_deadline,
+                )
+                .await;
+                continue;
+            }
+        };
+
         let sample_start = Instant::now();
-        match select2(CMD_CHAN.receive(), hx711.read_raw_timeout(HX711_TIMEOUT_MS)).await {
+        match select2(CMD_CHAN.receive(), hx711.read_raw_timeout(remaining_ms)).await {
             Either::First(env) => {
-                let resp = handle_command(
+                let (resp, touched_sensor) = handle_command(
                     env,
                     &mut hx711,
                     &mut cal_storage,
@@ -157,29 +180,49 @@ async fn hx711_task(mut hx711: Hx711Driver<'static>, mut cal_storage: Calibratio
                 )
                 .await;
                 RESP_CHAN.send(resp).await;
+                HEARTBEAT_HX711.fetch_add(1, Ordering::Relaxed);
+                if touched_sensor {
+                    sensor_deadline = Instant::now() + Duration::from_millis(HX711_TIMEOUT_MS);
+                }
             }
             Either::Second(res) => {
-                HEARTBEAT_HX711.fetch_add(1, Ordering::Relaxed);
-                match res {
-                    Ok(raw_adc) => {
-                        let _ = process_raw_sample(
-                            raw_adc,
-                            &cal_state,
-                            &mut filter,
-                            &mut sensor_health,
-                        );
-                    }
-                    Err(DaqError::SensorTimeout) => {
-                        sensor_health.record_timeout();
-                        LATEST_SAMPLE.sender().clear();
-                    }
-                    Err(_) => {}
-                }
-                if sample_start.elapsed() < Duration::from_millis(FAST_SAMPLE_THRESHOLD_MS) {
-                    Timer::after(Duration::from_millis(SHORTED_DOUT_YIELD_MS)).await;
-                }
+                handle_idle_sample_result(
+                    res,
+                    sample_start,
+                    &cal_state,
+                    &mut filter,
+                    &mut sensor_health,
+                    &mut sensor_deadline,
+                )
+                .await;
             }
         }
+    }
+}
+
+async fn handle_idle_sample_result(
+    res: Result<i32, DaqError>,
+    sample_start: Instant,
+    cal_state: &CalibrationState,
+    filter: &mut ThrustFilter,
+    sensor_health: &mut SensorHealth,
+    sensor_deadline: &mut Instant,
+) {
+    HEARTBEAT_HX711.fetch_add(1, Ordering::Relaxed);
+    match res {
+        Ok(raw_adc) => {
+            let _ = process_raw_sample(raw_adc, cal_state, filter, sensor_health);
+            *sensor_deadline = Instant::now() + Duration::from_millis(HX711_TIMEOUT_MS);
+            if sample_start.elapsed() < Duration::from_millis(FAST_SAMPLE_THRESHOLD_MS) {
+                Timer::after(Duration::from_millis(SHORTED_DOUT_YIELD_MS)).await;
+            }
+        }
+        Err(DaqError::SensorTimeout) => {
+            sensor_health.record_timeout();
+            LATEST_SAMPLE.sender().clear();
+            *sensor_deadline = Instant::now() + Duration::from_millis(HX711_TIMEOUT_MS);
+        }
+        Err(_) => {}
     }
 }
 
@@ -190,26 +233,10 @@ async fn perform_initial_tare(
     sensor_health: &mut SensorHealth,
 ) {
     let _busy = BusyGuard::acquire();
-    match hx711.read_average(TARE_SAMPLES, HX711_TIMEOUT_MS).await {
-        Ok(avg) => {
-            let mut rail_stuck = false;
-            for _ in 0..RAIL_FAULT_THRESHOLD {
-                if sensor_health.record_raw(avg) == SensorStatus::RailStuck {
-                    rail_stuck = true;
-                    break;
-                }
-            }
-            if !rail_stuck {
-                cal_state.apply_tare(avg);
-                filter.reset();
-            }
-        }
-        Err(DaqError::SensorTimeout) => {
-            sensor_health.record_timeout();
-        }
-        Err(_) => {}
+    if let Ok(avg) = read_checked_average(hx711, sensor_health, TARE_SAMPLES).await {
+        cal_state.apply_tare(avg);
+        filter.reset();
     }
-    HEARTBEAT_HX711.fetch_add(1, Ordering::Relaxed);
 }
 
 async fn handle_command(
@@ -219,7 +246,8 @@ async fn handle_command(
     cal_state: &mut CalibrationState,
     filter: &mut ThrustFilter,
     sensor_health: &mut SensorHealth,
-) -> Envelope<Response> {
+) -> (Envelope<Response>, bool) {
+    let mut touched_sensor = false;
     let result = match env.payload {
         Command::Ping => Ok(Response::Pong {
             uptime_ms: Instant::now().as_millis(),
@@ -233,8 +261,14 @@ async fn handle_command(
             latest_filtered_gf: filter.latest_filtered_gf(),
             cal_persisted: cal_state.is_persisted(),
         }),
-        Command::Tare => handle_tare(hx711, cal_state, filter, sensor_health).await,
-        Command::CalReadZero => handle_cal_read_zero(hx711, cal_state, sensor_health).await,
+        Command::Tare => {
+            touched_sensor = true;
+            handle_tare(hx711, cal_state, filter, sensor_health).await
+        }
+        Command::CalReadZero => {
+            touched_sensor = true;
+            handle_cal_read_zero(hx711, cal_state, sensor_health).await
+        }
         Command::CalCommitLoad { known_weight_kg } => {
             handle_cal_commit_load(
                 known_weight_kg,
@@ -243,6 +277,7 @@ async fn handle_command(
                 cal_state,
                 filter,
                 sensor_health,
+                &mut touched_sensor,
             )
             .await
         }
@@ -255,6 +290,7 @@ async fn handle_command(
             Ok(Response::StreamState { enabled })
         }
         Command::ReadSnapshot => {
+            touched_sensor = true;
             handle_read_snapshot(hx711, cal_state, filter, sensor_health).await
         }
     };
@@ -264,11 +300,14 @@ async fn handle_command(
         Err(err) => Response::Error(err),
     };
 
-    Envelope {
-        version: PROTOCOL_VERSION,
-        seq: env.seq,
-        payload,
-    }
+    (
+        Envelope {
+            version: PROTOCOL_VERSION,
+            seq: env.seq,
+            payload,
+        },
+        touched_sensor,
+    )
 }
 
 async fn handle_tare(
@@ -306,6 +345,7 @@ async fn handle_cal_commit_load(
     cal_state: &mut CalibrationState,
     filter: &mut ThrustFilter,
     sensor_health: &mut SensorHealth,
+    touched_sensor: &mut bool,
 ) -> Result<Response, DaqError> {
     let Some(raw_zero) = cal_state.pending_zero_baseline() else {
         return Err(DaqError::CalibrationNotStarted);
@@ -319,6 +359,7 @@ async fn handle_cal_commit_load(
     }
 
     let _busy = BusyGuard::acquire();
+    *touched_sensor = true;
 
     let raw_loaded = read_checked_average(hx711, sensor_health, CALIBRATION_SAMPLES).await?;
     let new_factor = compute_cal_factor(raw_zero, raw_loaded, known_weight_kg)?;
