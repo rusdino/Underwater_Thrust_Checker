@@ -1,0 +1,18 @@
+# PlatformIO / Arduino build artifacts
+.pio/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Rust build artifacts
+target/
+firmware/target/
+
+# Generated runtime logs & plots (keep logs/.gitkeep)
+logs/*.csv
+logs/*.png
+
+# Editor / OS
+.DS_Store
+*.swp
