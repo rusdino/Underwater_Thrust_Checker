@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["crates/daq-proto"]
+members = ["crates/daq-proto", "crates/daq-dsp"]
 exclude = ["firmware"]
