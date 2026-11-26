@@ -30,15 +30,15 @@ The existing Arduino + Python prototype on branch `stable` works functionally, b
    - Power-loss-safe, wear-leveled flash persistence for calibration data via `esp-storage` + `sequential-storage` on a dedicated partition that firmware reflashes will not erase.
    - Compile-time shared binary serial protocol (`daq-proto`: `postcard` + COBS framing + CRC-32 + sequence numbers).
 4. **Full Rust Host Tooling (`daq-host`):**
-   - Single compiled Rust CLI binary replacing `host_logger/daq_logger.py` and `host_logger/plot_curves.py`.
-   - Auto-detects serial port with `Ping`/`Pong` device handshake, supports interactive menu and direct subcommands for Calibration, Tare, Info, Continuous CSV logging, Interactive Step-Snapshot CSV logging (manual `Throttle_DShot_%`, `Voltage_V`, `Current_A` -> computed `Power_W` & `Efficiency_gf_per_W`), and high-resolution PNG curve plotting via `plotters`.
+   - Single compiled Rust binary replacing `host_logger/daq_logger.py` and `host_logger/plot_curves.py`, providing a **native desktop GUI** (`eframe`/`egui` + `egui_plot`) by default—with live rolling plots, Step-Snapshot form/table/live curves, Dry Calibration wizard, one-click In-Water Tare, and high-res PNG export (`plotters`)—while retaining headless CLI subcommands (`step`, `continuous`, `tare`, `calibrate`, `info`, `plot`).
+   - Auto-detects serial port with `Ping`/`Pong` device handshake, supports Continuous CSV logging, Interactive Step-Snapshot CSV logging (manual `Throttle_DShot_%`, `Voltage_V`, `Current_A` -> computed `Power_W` & `Efficiency_gf_per_W`), and high-resolution PNG curve plotting via `plotters`.
 5. **Host-Testable Core Logic:** Protocol framing/CRC, DSP filtering, calibration math, and fault logic live in pure `#![no_std]` library crates tested on the host via `cargo test`.
 
 ### Non-Goals
 - Adding ESC signal generation (PWM/DShot) or I2C voltage/current sensors to the ESP32—electrical isolation of the Wheatstone bridge remains strictly preserved.
 - Supporting non-Xtensa MCUs (e.g., STM32, ESP32-C3/C6) or RTIC.
 - Maintaining backwards wire compatibility with the old plain-ASCII Arduino commands (`c`, `t`, `s`, `r`, `p`).
-- Building a GUI/web frontend or pushing to a remote git repository.
+- Building a web/browser frontend (Tauri/WebView/Node.js) or pushing to a remote git repository.
 
 ### Anti-Goals (Failure Conditions)
 - **Silent data corruption:** Truncated, bit-flipped, or ROM-bootloader-interleaved serial bytes being accepted as valid thrust measurements or written to CSV.
@@ -85,7 +85,15 @@ thrust_checker/
 ├── crates/
 │   ├── daq-proto/              # #![no_std] shared wire types + postcard/COBS/CRC-32 codec
 │   ├── daq-dsp/                # #![no_std] Median-5 + EMA filter, calibration & snapshot math, sanity checks
-│   └── daq-host/               # std Rust CLI logger (serialport, clap, csv) + PNG plotter (plotters)
+│   └── daq-host/               # std Rust native GUI (eframe/egui + egui_plot), CLI (clap), serial/CSV, PNG plotter (plotters)
+│       └── src/
+│           ├── main.rs         # Entry point (default GUI or clap CLI subcommand dispatch)
+│           ├── cli.rs          # Headless CLI subcommands (step, continuous, tare, calibrate, info, plot)
+│           ├── gui.rs          # eframe/egui desktop UI (Top Bar + 3 tabs)
+│           ├── worker.rs       # Dedicated background serial I/O worker thread & mpsc channels
+│           ├── serial_client.rs# Transport trait, SerialTransport, port auto-detect, Ping/Pong handshake
+│           ├── logger.rs       # ContinuousCsvWriter & StepCsvWriter (immediate flush)
+│           └── plotter.rs      # Offline PNG curve generator (plotters BitMapBackend)
 ├── firmware/                   # Standalone #![no_std] ESP32 Embassy binary crate
 │   ├── Cargo.toml              # Depends on ../crates/daq-proto and ../crates/daq-dsp
 │   ├── .cargo/config.toml      # target = "xtensa-esp32-none-elf", build-std = ["core"], espflash runner
@@ -164,11 +172,17 @@ thrust_checker/
   - Uses `esp-storage::FlashStorage` + `sequential-storage::map` storing a versioned key/value entry for `cal_factor: f32`. Handles flash corruption or virgin flash gracefully by returning `cal_persisted = false` and falling back to `DEFAULT_CAL_FACTOR`.
 - **Boot Behavior:** Loads `cal_factor` from flash, applies scale, and attempts initial 25-sample tare (with 2 s timeout). If HX711 is disconnected at boot, firmware still boots cleanly into `SensorStatus::Timeout` so `daq-host info` reports the exact hardware fault instead of hanging.
 
-### 5.5 Host CLI & Plotter (`crates/daq-host/`)
-- **Interface (`clap`):**
-  - Default (no subcommand): Interactive menu mirroring the existing workflow (`[1] Step-Snapshot`, `[2] Continuous Stream`, `[3] In-Water Tare`, `[4] Dry Calibration`, `[5] System Info`, `[6] Plot Latest/Selected CSV`, `[q] Quit`).
+### 5.5 Host Application: Native GUI & CLI (`crates/daq-host/`)
+- **Native Desktop GUI (`eframe`/`egui` + `egui_plot`, default launch):**
+  - **Background Serial Worker (`worker.rs`):** Dedicated `std::thread` owning `Option<DaqClient<SerialTransport>>` and optional `ContinuousCsvWriter`, communicating with the UI thread over `std::sync::mpsc` channels (and calling `egui::Context::request_repaint()` on incoming samples/events) so the 60 FPS UI never blocks on serial I/O or timeouts.
+  - **Top Bar:** Serial port dropdown + Refresh button, Connect/Disconnect button, connection & `SensorStatus` indicator (`OK` / `Timeout` / `RailStuck`), active `cal_factor` display (`counts/gf`, persisted badge), and one-click **In-Water Tare** button.
+  - **Tab 1 — Live Monitor & Continuous Log:** Large real-time readout (`kgf` & `gf`), rolling `egui_plot` chart (`Raw` vs `Filtered`), **Start/Stop Record CSV** button (`logs/continuous_<timestamp>.csv`), and **Export PNG** button.
+  - **Tab 2 — Step-Snapshot Test:** Inputs for `Throttle_DShot_%`, `Voltage_V`, `Current_A` + **Take Snapshot (20 samples)** button (creates/appends/flushes `logs/step_test_<timestamp>.csv`), scrollable data table (`Power_W` & `Efficiency_gf_per_W`), live 3-panel `egui_plot` curves (*Thrust vs Throttle*, *Power & Current vs Throttle*, *Efficiency vs Thrust*), **New Session** button, and **Export PNG** button (`plotters`).
+  - **Tab 3 — Dry Calibration Wizard:** 2-step flow (*Read Zero Baseline* $\to$ input known weight in `kg` $\to$ *Commit & Save to Flash* with verification `kgf`/`gf` & `Cancel`).
+- **Headless CLI Fallback (`clap`):**
+  - Default (no args) or `gui`: launches the native desktop GUI (`eframe`).
   - Direct subcommands: `step`, `continuous`, `tare`, `calibrate`, `info`, `plot [CSV_PATH] [-o OUTPUT_PNG]`.
-  - Common serial flags: `--port <PATH>` (optional; auto-detects preferring `CP210`/`CH340`/`FTDI`/`USB`/`ACM` with selection prompt if multiple found), `--baud <RATE>` (default `115200`).
+  - Common serial flags: `--port <PATH>` (optional; auto-detects preferring `CP210`/`CH340`/`FTDI`/`USB`/`ACM` with selection prompt in CLI if multiple found), `--baud <RATE>` (default `115200`).
 - **Connection Handshake:** On serial open, waits briefly for ESP32 auto-reset, then sends `Ping` with retries (up to 3 s) until a valid `Pong` is decoded, ensuring clean sync past ROM bootloader text.
 - **CSV Log Schemas (Preserved Identically in `logs/`):**
   - Continuous (`logs/continuous_<YYYYMMDD_HHMMSS>.csv`):  
@@ -198,6 +212,6 @@ thrust_checker/
 
 ## 7. Left to the Builder
 
-- Selecting exact compatible crate versions in `Cargo.toml` for `rustc +esp 1.97.0-nightly` (`esp-hal`, `esp-rtos`, `embassy-executor`, `embassy-time`, `embassy-sync`, `esp-storage`, `sequential-storage`, `postcard`, `cobs`, `crc`, `plotters`, `serialport`, `clap`, `csv`, `chrono`).
+- Selecting exact compatible crate versions in `Cargo.toml` for `rustc +esp 1.97.0-nightly` and `rustc 1.100.0` (`esp-hal`, `esp-rtos`, `embassy-executor`, `embassy-time`, `embassy-sync`, `esp-storage`, `sequential-storage`, `postcard`, `cobs`, `crc`, `eframe` and `egui_plot` with matched minor versions e.g. `0.31`–`0.38`, `plotters`, `serialport`, `clap`, `csv`, `chrono`).
 - Exact internal `embassy-sync` channel capacities, retry counts, and `plotters` visual styling/font configuration on Linux.
 - Exact `espflash` configuration file (`espflash.toml` if helpful for automatic `partitions.csv` usage).
