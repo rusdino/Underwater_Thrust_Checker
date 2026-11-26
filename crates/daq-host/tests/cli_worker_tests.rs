@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, ErrorKind},
+    io::{self, BufRead, Cursor, ErrorKind},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -12,7 +12,9 @@ use std::{
 
 use clap::Parser;
 use daq_host::{
-    cli::{resolve_plot_paths, run_continuous_loop, Cli, Commands},
+    cli::{
+        dispatch, resolve_plot_paths, run_calibrate_with_io, run_continuous_loop, Cli, Commands,
+    },
     worker::{spawn_worker_with_connector, UiToWorker, WorkerToUi},
     ByteTransport, ContinuousCsvWriter, DaqClient, HostError, PortChoice,
 };
@@ -555,5 +557,357 @@ fn worker_handles_connect_streaming_csv_snapshot_calibration_errors_and_shutdown
     assert_eq!(
         recorded_cmds.last(),
         Some(&Command::SetStreaming { enabled: false })
+    );
+}
+
+struct FailOnSecondLineReader {
+    lines_read: usize,
+}
+
+impl io::Read for FailOnSecondLineReader {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl BufRead for FailOnSecondLineReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        Ok(&[])
+    }
+
+    fn consume(&mut self, _amt: usize) {}
+
+    fn read_line(&mut self, buf: &mut String) -> io::Result<usize> {
+        self.lines_read += 1;
+        if self.lines_read == 1 {
+            buf.push('\n');
+            Ok(1)
+        } else {
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "simulated stdin read failure",
+            ))
+        }
+    }
+}
+
+#[test]
+fn calibrate_rejects_invalid_weight_before_serial_and_cancels_on_step2_abort() {
+    // Invalid --weight-kg must fail before attempting to open the serial port.
+    for bad_weight in ["0", "-1.5", "NaN"] {
+        let cli = Cli::try_parse_from([
+            "daq-host",
+            "calibrate",
+            "--port",
+            "/dev/nonexistent_serial_port_xyz",
+            "--weight-kg",
+            bad_weight,
+        ])
+        .expect("clap parses calibrate flag");
+        let err = dispatch(cli).expect_err("invalid --weight-kg must fail before serial open");
+        assert!(
+            matches!(err, HostError::InvalidInput(_)),
+            "expected InvalidInput for {bad_weight}, got {err:?}"
+        );
+    }
+
+    // Cancelling at Step 2 after CalReadZero must send Command::CalCancel.
+    let sent_cancel = Arc::new(Mutex::new(Vec::new()));
+    let transport_cancel =
+        SharedMockTransport::new(Arc::clone(&sent_cancel), |env| match env.payload {
+            Command::Ping => vec![encode_response_bytes(
+                env.seq,
+                Response::Pong { uptime_ms: 1 },
+            )],
+            Command::CalReadZero => vec![encode_response_bytes(
+                env.seq,
+                Response::CalZeroReady {
+                    raw_zero_baseline: 4200,
+                },
+            )],
+            Command::CalCancel => vec![encode_response_bytes(env.seq, Response::CalCancelled)],
+            other => panic!("unexpected command: {other:?}"),
+        });
+    let mut client =
+        DaqClient::connect_and_handshake(transport_cancel, Duration::from_millis(500)).unwrap();
+    let mut input = Cursor::new(b"\nq\n".to_vec());
+    let mut out = Vec::new();
+    run_calibrate_with_io(&mut client, None, &mut input, &mut out)
+        .expect("cancel should return Ok(())");
+    assert_eq!(
+        sent_cancel.lock().unwrap().as_slice(),
+        &[Command::Ping, Command::CalReadZero, Command::CalCancel]
+    );
+
+    // A stdin I/O failure on Step 2 after CalReadZero must also send Command::CalCancel.
+    let sent_err = Arc::new(Mutex::new(Vec::new()));
+    let transport_err = SharedMockTransport::new(Arc::clone(&sent_err), |env| match env.payload {
+        Command::Ping => vec![encode_response_bytes(
+            env.seq,
+            Response::Pong { uptime_ms: 2 },
+        )],
+        Command::CalReadZero => vec![encode_response_bytes(
+            env.seq,
+            Response::CalZeroReady {
+                raw_zero_baseline: 4300,
+            },
+        )],
+        Command::CalCancel => vec![encode_response_bytes(env.seq, Response::CalCancelled)],
+        other => panic!("unexpected command: {other:?}"),
+    });
+    let mut client_err =
+        DaqClient::connect_and_handshake(transport_err, Duration::from_millis(500)).unwrap();
+    let mut failing_reader = FailOnSecondLineReader { lines_read: 0 };
+    let mut out2 = Vec::new();
+    let err = run_calibrate_with_io(&mut client_err, Some(2.0), &mut failing_reader, &mut out2)
+        .expect_err("Step 2 read error should propagate");
+    assert!(matches!(err, HostError::Io(_)));
+    assert_eq!(
+        sent_err.lock().unwrap().as_slice(),
+        &[Command::Ping, Command::CalReadZero, Command::CalCancel]
+    );
+}
+
+#[test]
+fn continuous_cli_loop_sends_stop_streaming_when_csv_write_fails() {
+    let dir = TempDir::new("cont_write_err");
+    let csv_path = dir.path().join("continuous_err.csv");
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let running = Arc::new(AtomicBool::new(true));
+
+    let transport = SharedMockTransport::new(Arc::clone(&sent), |env| match env.payload {
+        Command::Ping => vec![encode_response_bytes(
+            env.seq,
+            Response::Pong { uptime_ms: 1 },
+        )],
+        Command::SetStreaming { enabled: true } => vec![
+            encode_response_bytes(env.seq, Response::StreamState { enabled: true }),
+            encode_response_bytes(
+                0,
+                Response::StreamSample {
+                    time_ms: 100,
+                    raw_kgf: f32::NAN,
+                    filtered_kgf: 0.0,
+                    filtered_gf: 0.0,
+                },
+            ),
+        ],
+        Command::SetStreaming { enabled: false } => vec![encode_response_bytes(
+            env.seq,
+            Response::StreamState { enabled: false },
+        )],
+        other => panic!("unexpected command: {other:?}"),
+    });
+
+    let mut client =
+        DaqClient::connect_and_handshake(transport, Duration::from_millis(500)).unwrap();
+    let mut writer = ContinuousCsvWriter::create(&csv_path).unwrap();
+    let mut sink = Vec::new();
+
+    let err = run_continuous_loop(&mut client, &mut writer, &running, &mut sink)
+        .expect_err("non-finite StreamSample must fail CSV write");
+    assert!(matches!(err, HostError::InvalidInput(_)));
+
+    let recorded_cmds = sent.lock().unwrap();
+    assert_eq!(
+        recorded_cmds.as_slice(),
+        &[
+            Command::Ping,
+            Command::SetStreaming { enabled: true },
+            Command::SetStreaming { enabled: false },
+        ]
+    );
+}
+
+struct LiveFeedMockTransport {
+    shared_rx: Arc<Mutex<VecDeque<u8>>>,
+    tx_decoder: FrameDecoder,
+    sent_commands: Arc<Mutex<Vec<Command>>>,
+    on_command: MockResponder,
+}
+
+impl ByteTransport for LiveFeedMockTransport {
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        for &byte in buf {
+            if let Some(decoded) = self.tx_decoder.push_byte::<Command>(byte) {
+                let env = decoded.map_err(|err| {
+                    io::Error::new(ErrorKind::InvalidData, format!("bad cmd frame: {err:?}"))
+                })?;
+                if let Ok(mut guard) = self.sent_commands.lock() {
+                    guard.push(env.payload);
+                }
+                let chunks = (self.on_command)(&env);
+                if let Ok(mut rx) = self.shared_rx.lock() {
+                    for chunk in chunks {
+                        rx.extend(chunk);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut rx = self
+            .shared_rx
+            .lock()
+            .map_err(|_| io::Error::other("poisoned rx mutex"))?;
+        if rx.is_empty() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "mock rx empty"));
+        }
+        let count = buf.len().min(rx.len());
+        for slot in buf.iter_mut().take(count) {
+            *slot = rx.pop_front().expect("checked non-empty");
+        }
+        Ok(count)
+    }
+}
+
+#[test]
+fn worker_does_not_interrupt_active_streaming_with_get_info() {
+    let dir = TempDir::new("worker_no_active_poll");
+    let cont_csv = dir.path().join("continuous_no_drop.csv");
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent_for_conn = Arc::clone(&sent);
+    let shared_rx = Arc::new(Mutex::new(VecDeque::new()));
+    let rx_for_conn = Arc::clone(&shared_rx);
+    let repaint_cb = Arc::new(|| {});
+
+    let mut worker = spawn_worker_with_connector(
+        move |_port, _baud| {
+            Ok(LiveFeedMockTransport {
+                shared_rx: Arc::clone(&rx_for_conn),
+                tx_decoder: FrameDecoder::new(),
+                sent_commands: Arc::clone(&sent_for_conn),
+                on_command: Box::new(|env| match env.payload {
+                    Command::Ping => vec![encode_response_bytes(
+                        env.seq,
+                        Response::Pong { uptime_ms: 10 },
+                    )],
+                    Command::GetInfo => vec![encode_response_bytes(
+                        env.seq,
+                        Response::Info {
+                            cal_factor_counts_per_gf: 210.0,
+                            tare_offset_raw: 0,
+                            streaming: true,
+                            sensor_status: SensorStatus::Ok,
+                            latest_raw_gf: 0.0,
+                            latest_filtered_gf: 0.0,
+                            cal_persisted: true,
+                        },
+                    )],
+                    Command::SetStreaming { enabled } => vec![encode_response_bytes(
+                        env.seq,
+                        Response::StreamState { enabled },
+                    )],
+                    other => panic!("unexpected command during stream test: {other:?}"),
+                }),
+            })
+        },
+        mock_port_lister,
+        repaint_cb,
+    );
+
+    worker
+        .send(UiToWorker::Connect {
+            port: "/dev/ttyUSB0".to_string(),
+            baud: 115_200,
+        })
+        .unwrap();
+
+    let mut connected = false;
+    for _ in 0..10 {
+        if let Some(WorkerToUi::Connected { .. }) = worker.recv_timeout(Duration::from_millis(200))
+        {
+            connected = true;
+            break;
+        }
+    }
+    assert!(connected);
+
+    worker
+        .send(UiToWorker::StartContinuousCsv {
+            path: cont_csv.clone(),
+        })
+        .unwrap();
+    let mut started = false;
+    for _ in 0..10 {
+        if let Some(WorkerToUi::ContinuousCsvStarted { .. }) =
+            worker.recv_timeout(Duration::from_millis(200))
+        {
+            started = true;
+            break;
+        }
+    }
+    assert!(started);
+
+    // Feed 17 samples at 100 ms intervals (~1.7 s, longer than HEALTH_POLL_SILENT_INTERVAL = 1.5 s).
+    let expected_samples = 17usize;
+    for i in 0..expected_samples {
+        let bytes = encode_response_bytes(
+            0,
+            Response::StreamSample {
+                time_ms: (i as u64 + 1) * 100,
+                raw_kgf: 1.0 + i as f32 * 0.01,
+                filtered_kgf: 1.0 + i as f32 * 0.01,
+                filtered_gf: 1000.0 + i as f32 * 10.0,
+            },
+        );
+        shared_rx.lock().unwrap().extend(bytes);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let mut received_samples = 0usize;
+    let drain_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while received_samples < expected_samples && std::time::Instant::now() < drain_deadline {
+        if let Some(WorkerToUi::StreamSample { .. }) =
+            worker.recv_timeout(Duration::from_millis(50))
+        {
+            received_samples += 1;
+        }
+    }
+    assert_eq!(received_samples, expected_samples);
+
+    worker.send(UiToWorker::StopContinuousCsv).unwrap();
+    let mut stopped_rows = None;
+    for _ in 0..10 {
+        if let Some(WorkerToUi::ContinuousCsvStopped { row_count, .. }) =
+            worker.recv_timeout(Duration::from_millis(200))
+        {
+            stopped_rows = Some(row_count);
+            break;
+        }
+    }
+    assert_eq!(stopped_rows, Some(expected_samples as u64));
+
+    let get_info_count_during_stream = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|cmd| matches!(cmd, Command::GetInfo))
+        .count();
+    assert_eq!(
+        get_info_count_during_stream, 1,
+        "only initial handshake GetInfo should run while 10 Hz samples are arriving"
+    );
+
+    // Once streaming goes silent past STREAM_SILENCE_THRESHOLD (1.2 s), health polling resumes.
+    std::thread::sleep(Duration::from_millis(1400));
+    let get_info_count_after_silence = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|cmd| matches!(cmd, Command::GetInfo))
+        .count();
+    assert!(
+        get_info_count_after_silence >= 2,
+        "GetInfo polling should resume after stream silence"
+    );
+
+    worker.shutdown();
+    assert_eq!(
+        fs::read_to_string(&cont_csv).unwrap().lines().count(),
+        expected_samples + 1
     );
 }

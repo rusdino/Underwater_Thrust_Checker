@@ -26,7 +26,6 @@ const DISCONNECT_CMD_TIMEOUT: Duration = Duration::from_millis(300);
 const IDLE_POLL_SLICE: Duration = Duration::from_millis(20);
 const DISCONNECTED_RECV_WAIT: Duration = Duration::from_millis(25);
 const HEALTH_POLL_SILENT_INTERVAL: Duration = Duration::from_millis(1500);
-const HEALTH_POLL_ACTIVE_INTERVAL: Duration = Duration::from_secs(4);
 const STREAM_SILENCE_THRESHOLD: Duration = Duration::from_millis(1200);
 const MAX_DRAIN_FRAMES_PER_TICK: usize = 16;
 
@@ -726,17 +725,10 @@ impl<T: ByteTransport, F: FnMut(&str, u32) -> Result<T, HostError>> WorkerRuntim
     }
 
     fn maybe_poll_health(&mut self) {
-        let elapsed_since_poll = self.last_info_poll.elapsed();
         let stream_silent = self
             .last_sample_at
             .is_none_or(|t| t.elapsed() >= STREAM_SILENCE_THRESHOLD);
-        let interval = if stream_silent {
-            HEALTH_POLL_SILENT_INTERVAL
-        } else {
-            HEALTH_POLL_ACTIVE_INTERVAL
-        };
-
-        if elapsed_since_poll >= interval {
+        if stream_silent && self.last_info_poll.elapsed() >= HEALTH_POLL_SILENT_INTERVAL {
             self.refresh_info_best_effort();
         }
     }

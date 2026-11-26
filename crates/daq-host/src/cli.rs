@@ -99,7 +99,7 @@ pub enum Commands {
         serial: SerialArgs,
 
         /// Known calibration mass in kg (prompts interactively if omitted)
-        #[arg(short = 'w', long = "weight-kg")]
+        #[arg(short = 'w', long = "weight-kg", allow_negative_numbers = true)]
         weight_kg: Option<f32>,
     },
 
@@ -331,30 +331,61 @@ fn execute_tare<T: ByteTransport>(client: &mut DaqClient<T>) -> Result<(), HostE
 }
 
 fn run_calibrate_mode(args: SerialArgs, weight_kg_arg: Option<f32>) -> Result<(), HostError> {
+    if let Some(w) = weight_kg_arg {
+        validate_positive_weight_kg(w)?;
+    }
+
     let mut client = connect_cli_client(args)?;
     let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let mut stdout = io::stdout();
+    run_calibrate_with_io(&mut client, weight_kg_arg, &mut stdin_lock, &mut stdout)
+}
 
-    println!("\n=== Dry Scale Calibration Wizard (Persisted to ESP32 Flash) ===");
-    println!("Step 1: Remove ALL weight/load from the load cell.");
-    print!("Press ENTER when unloaded to read 30-sample zero baseline (or 'q' to cancel): ");
-    io::stdout().flush()?;
+/// Runs the 2-step Dry Scale Calibration flow against an open `DaqClient`.
+///
+/// Validates any pre-supplied `--weight-kg` before issuing `CalReadZero` and sends
+/// best-effort `Command::CalCancel` if Step 2 is aborted or errors after `CalReadZero`.
+pub fn run_calibrate_with_io<T: ByteTransport>(
+    client: &mut DaqClient<T>,
+    weight_kg_arg: Option<f32>,
+    reader: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), HostError> {
+    if let Some(w) = weight_kg_arg {
+        validate_positive_weight_kg(w)?;
+    }
+
+    writeln!(
+        out,
+        "\n=== Dry Scale Calibration Wizard (Persisted to ESP32 Flash) ==="
+    )?;
+    writeln!(out, "Step 1: Remove ALL weight/load from the load cell.")?;
+    write!(
+        out,
+        "Press ENTER when unloaded to read 30-sample zero baseline (or 'q' to cancel): "
+    )?;
+    out.flush()?;
 
     let mut line = String::new();
-    let read_bytes = stdin.lock().read_line(&mut line)?;
+    let read_bytes = reader.read_line(&mut line)?;
     if read_bytes == 0
         || matches!(
             line.trim().to_ascii_lowercase().as_str(),
             "q" | "quit" | "cancel"
         )
     {
-        println!("[CAL] Cancelled before Step 1.");
+        writeln!(out, "[CAL] Cancelled before Step 1.")?;
         return Ok(());
     }
 
-    println!("[CAL] Reading 30-sample zero baseline...");
+    writeln!(out, "[CAL] Reading 30-sample zero baseline...")?;
     let raw_zero = match client.send_command(Command::CalReadZero, CAL_ZERO_TIMEOUT)? {
         Response::CalZeroReady { raw_zero_baseline } => {
-            println!("[CAL] Step 1 complete: raw_zero_baseline = {raw_zero_baseline} counts");
+            writeln!(
+                out,
+                "[CAL] Step 1 complete: raw_zero_baseline = {raw_zero_baseline} counts"
+            )?;
             raw_zero_baseline
         }
         other => {
@@ -366,12 +397,26 @@ fn run_calibrate_mode(args: SerialArgs, weight_kg_arg: Option<f32>) -> Result<()
 
     let known_weight_kg = match weight_kg_arg {
         Some(w) => {
-            validate_positive_weight_kg(w)?;
-            println!("[CAL] Using --weight-kg = {w:.4} kg; place weight on load cell now.");
-            print!("Press ENTER when weight is stable (or 'q' to cancel): ");
-            io::stdout().flush()?;
+            writeln!(
+                out,
+                "[CAL] Using --weight-kg = {w:.4} kg; place weight on load cell now."
+            )?;
+            write!(
+                out,
+                "Press ENTER when weight is stable (or 'q' to cancel): "
+            )?;
+            if let Err(err) = out.flush() {
+                let _ = client.send_command(Command::CalCancel, SHORT_CMD_TIMEOUT);
+                return Err(err.into());
+            }
             let mut confirm = String::new();
-            let n = stdin.lock().read_line(&mut confirm)?;
+            let n = match reader.read_line(&mut confirm) {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = client.send_command(Command::CalCancel, SHORT_CMD_TIMEOUT);
+                    return Err(err.into());
+                }
+            };
             if n == 0
                 || matches!(
                     confirm.trim().to_ascii_lowercase().as_str(),
@@ -379,27 +424,39 @@ fn run_calibrate_mode(args: SerialArgs, weight_kg_arg: Option<f32>) -> Result<()
                 )
             {
                 let _ = client.send_command(Command::CalCancel, SHORT_CMD_TIMEOUT);
-                println!("[CAL] Calibration cancelled.");
+                writeln!(out, "[CAL] Calibration cancelled.")?;
                 return Ok(());
             }
             w
         }
         None => {
-            println!("\nStep 2: Place the known calibration weight on the load cell.");
-            match prompt_positive_f32("Enter known weight in kg (e.g. 2.50), or 'q' to cancel: ")? {
-                Some(w) => w,
-                None => {
+            writeln!(
+                out,
+                "\nStep 2: Place the known calibration weight on the load cell."
+            )?;
+            match prompt_positive_f32_with_io(
+                "Enter known weight in kg (e.g. 2.50), or 'q' to cancel: ",
+                reader,
+                out,
+            ) {
+                Ok(Some(w)) => w,
+                Ok(None) => {
                     let _ = client.send_command(Command::CalCancel, SHORT_CMD_TIMEOUT);
-                    println!("[CAL] Calibration cancelled.");
+                    writeln!(out, "[CAL] Calibration cancelled.")?;
                     return Ok(());
+                }
+                Err(err) => {
+                    let _ = client.send_command(Command::CalCancel, SHORT_CMD_TIMEOUT);
+                    return Err(err);
                 }
             }
         }
     };
 
-    println!(
+    writeln!(
+        out,
         "[CAL] Reading 30 loaded samples for {known_weight_kg:.4} kg, saving flash & verifying (10 samples)..."
-    );
+    )?;
     match client.send_command(
         Command::CalCommitLoad { known_weight_kg },
         CAL_COMMIT_TIMEOUT,
@@ -411,11 +468,20 @@ fn run_calibrate_mode(args: SerialArgs, weight_kg_arg: Option<f32>) -> Result<()
             verify_kgf,
             verify_gf,
         }) => {
-            println!("\n[CAL] Calibration committed and saved to flash!");
-            println!("  Zero baseline raw : {raw_zero_baseline} (step1={raw_zero})");
-            println!("  Loaded raw        : {raw_loaded}");
-            println!("  New cal_factor    : {cal_factor_counts_per_gf:.4} counts/gf");
-            println!("  Verification read : {verify_kgf:+.4} kgf ({verify_gf:+.2} gf)");
+            writeln!(out, "\n[CAL] Calibration committed and saved to flash!")?;
+            writeln!(
+                out,
+                "  Zero baseline raw : {raw_zero_baseline} (step1={raw_zero})"
+            )?;
+            writeln!(out, "  Loaded raw        : {raw_loaded}")?;
+            writeln!(
+                out,
+                "  New cal_factor    : {cal_factor_counts_per_gf:.4} counts/gf"
+            )?;
+            writeln!(
+                out,
+                "  Verification read : {verify_kgf:+.4} kgf ({verify_gf:+.2} gf)"
+            )?;
             Ok(())
         }
         Ok(other) => {
@@ -480,22 +546,29 @@ pub fn run_continuous_loop<T: ByteTransport>(
                     filtered_kgf,
                     filtered_gf,
                 } => {
-                    let row = writer.write_sample(
+                    match writer.write_sample(
                         time_ms,
                         f64::from(raw_kgf),
                         f64::from(filtered_kgf),
                         f64::from(filtered_gf),
-                    )?;
-                    let _ = write!(
-                        out,
-                        "\r[REC #{:04}] t={:6.2}s | Raw: {:+7.4} kgf | Filtered: {:+7.4} kgf ({:+8.2} gf)",
-                        writer.row_count(),
-                        row.elapsed_s,
-                        raw_kgf,
-                        filtered_kgf,
-                        filtered_gf
-                    );
-                    let _ = out.flush();
+                    ) {
+                        Ok(row) => {
+                            let _ = write!(
+                                out,
+                                "\r[REC #{:04}] t={:6.2}s | Raw: {:+7.4} kgf | Filtered: {:+7.4} kgf ({:+8.2} gf)",
+                                writer.row_count(),
+                                row.elapsed_s,
+                                raw_kgf,
+                                filtered_kgf,
+                                filtered_gf
+                            );
+                            let _ = out.flush();
+                        }
+                        Err(err) => {
+                            loop_err = Some(err);
+                            break;
+                        }
+                    }
                 }
                 Response::Error(daq_err) => {
                     let _ = writeln!(out, "\n[DEVICE ERROR] {}", format_daq_error(daq_err));
@@ -641,13 +714,16 @@ fn validate_positive_weight_kg(w: f32) -> Result<(), HostError> {
     Ok(())
 }
 
-fn prompt_positive_f32(prompt: &str) -> Result<Option<f32>, HostError> {
-    let stdin = io::stdin();
+fn prompt_positive_f32_with_io(
+    prompt: &str,
+    reader: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<f32>, HostError> {
     loop {
-        print!("{prompt}");
-        io::stdout().flush()?;
+        write!(out, "{prompt}")?;
+        out.flush()?;
         let mut line = String::new();
-        let bytes = stdin.lock().read_line(&mut line)?;
+        let bytes = reader.read_line(&mut line)?;
         if bytes == 0 {
             return Ok(None);
         }
@@ -660,7 +736,10 @@ fn prompt_positive_f32(prompt: &str) -> Result<Option<f32>, HostError> {
         }
         match trimmed.parse::<f32>() {
             Ok(val) if validate_positive_weight_kg(val).is_ok() => return Ok(Some(val)),
-            _ => println!("  [!] Enter a valid positive finite weight in kg (or 'q' to cancel)."),
+            _ => writeln!(
+                out,
+                "  [!] Enter a valid positive finite weight in kg (or 'q' to cancel)."
+            )?,
         }
     }
 }
